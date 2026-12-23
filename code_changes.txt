@@ -1,0 +1,280 @@
+  // ======================= MEMORY CHECKERS =======================
+  localparam int PROG_WORDS = 267;                 // program = words 0..266 (word 266 is the halt loop)
+
+  logic [31:0] imem_golden [0:1023];               // copy of the program taken right after loading
+  logic [31:0] dmem_shadow [0:1023];               // dmem as rebuilt from the observed write bus
+  logic        mon_en      = 0;                    // monitors run only while this is 1
+  int          imem_fetches = 0;
+  int          dmem_writes  = 0;
+
+  // ---------------- INSTRUCTION MEMORY ----------------
+  // 1) one instruction word must equal the expected encoding
+  task automatic check_imem(input int idx, input logic [31:0] exp, input string name);
+    checks++;
+    if (u_imem.mem[idx] !== exp) begin
+      errors++;
+      $display("FAIL[%0d] imem %s: mem[%0d]=%h expected=%h", checks, name, idx, u_imem.mem[idx], exp);
+    end
+  endtask
+
+  // 2) program must not change during the run
+  task automatic snapshot_imem();                  // call right after the program is loaded
+    for (int i = 0; i < 1024; i++) imem_golden[i] = u_imem.mem[i];
+  endtask
+
+  task automatic check_imem_intact();              // call after the run
+    int bad = 0;
+    for (int i = 0; i < 1024; i++)
+      if (u_imem.mem[i] !== imem_golden[i]) begin
+        bad++;
+        if (bad <= 4) $display("imem word %0d changed: %h -> %h", i, imem_golden[i], u_imem.mem[i]);
+      end
+    checks++;
+    if (bad != 0) begin errors++; $display("FAIL[%0d] imem: %0d word(s) changed during the run", checks, bad); end
+  endtask
+
+  // 3) fetch monitor: called every clock while the core runs
+  task automatic check_imem_fetch();
+    imem_fetches++;
+    if (^imem_addr === 1'bx) begin
+      errors++; $display("FAIL imem fetch: X on imem_addr at %0t", $time);
+    end else begin
+      if (imem_addr[1:0] != 2'b00) begin
+        errors++; $display("FAIL imem fetch: misaligned pc %h at %0t", imem_addr, $time);
+      end
+      if (imem_addr[31:2] > PROG_WORDS + 1) begin   // 2 words of slack for fetches behind the halt loop
+        errors++; $display("FAIL imem fetch: pc %h ran past the program at %0t", imem_addr, $time);
+      end
+      if (imem_rdata !== u_imem.mem[imem_addr[31:2]]) begin
+        errors++; $display("FAIL imem fetch: rdata %h != mem[%0d]=%h at %0t",
+                           imem_rdata, imem_addr[31:2], u_imem.mem[imem_addr[31:2]], $time);
+      end
+      if (imem_addr[31:2] < PROG_WORDS && ^imem_rdata === 1'bx) begin
+        errors++; $display("FAIL imem fetch: X instruction at pc %h at %0t", imem_addr, $time);
+      end
+    end
+  endtask
+
+  // ---------------- DATA MEMORY ----------------
+  // 1) whole word, or selected byte lanes (be[i] = 1 checks byte i)
+  task automatic check_dmem(input logic [31:0] addr, input logic [31:0] exp, input string name);
+    checks++;
+    if (u_dmem.mem[addr >> 2] !== exp) begin
+      errors++;
+      $display("FAIL[%0d] dmem %s: mem[%h]=%h expected=%h", checks, name, addr, u_dmem.mem[addr >> 2], exp);
+    end
+  endtask
+
+  task automatic check_dmem_bytes(input logic [31:0] addr, input logic [31:0] exp,
+                                  input logic [3:0] be, input string name);
+    logic [31:0] mask;
+    mask = {{8{be[3]}}, {8{be[2]}}, {8{be[1]}}, {8{be[0]}}};
+    checks++;
+    if ((u_dmem.mem[addr >> 2] & mask) !== (exp & mask)) begin
+      errors++;
+      $display("FAIL[%0d] dmem %s: mem[%h]=%h expected=%h (lanes %b)", checks, name, addr,
+               u_dmem.mem[addr >> 2], exp, be);
+    end
+  endtask
+
+  // 2) addresses this program is allowed to write
+  function automatic bit dmem_addr_allowed(input logic [31:0] a);
+    return (a >= 32'h100 && a <= 32'h12B) ||       // part 1 words and the stress words
+           (a >= 32'h200 && a <= 32'h2BF) ||       // tail spill words
+           (a >= 32'h300 && a <= 32'h32B);         // tail AMO and load/store words
+  endfunction
+
+  // 3) write monitor: called every clock while the core runs
+  task automatic check_dmem_write();
+    if (dmem_we) begin
+      dmem_writes++;
+      if (^{dmem_addr, dmem_wdata, dmem_byte_en} === 1'bx) begin
+        errors++; $display("FAIL dmem write: X on addr/data/byte_en at %0t", $time);
+      end else begin
+        case (dmem_byte_en)
+          4'b0001, 4'b0010, 4'b0100, 4'b1000:      // byte: lane must match addr[1:0]
+            if (dmem_byte_en !== (4'b0001 << dmem_addr[1:0])) begin
+              errors++; $display("FAIL dmem write: byte lane %b != addr %h at %0t", dmem_byte_en, dmem_addr, $time);
+            end
+          4'b0011, 4'b1100:                         // halfword: addr[0]=0, lane matches addr[1]
+            if (dmem_addr[0] || dmem_byte_en !== (dmem_addr[1] ? 4'b1100 : 4'b0011)) begin
+              errors++; $display("FAIL dmem write: halfword lane %b != addr %h at %0t", dmem_byte_en, dmem_addr, $time);
+            end
+          4'b1111:                                  // word: aligned
+            if (dmem_addr[1:0] != 2'b00) begin
+              errors++; $display("FAIL dmem write: misaligned word write %h at %0t", dmem_addr, $time);
+            end
+          default: begin
+            errors++; $display("FAIL dmem write: illegal byte_en %b at %0t", dmem_byte_en, $time);
+          end
+        endcase
+        if (!dmem_addr_allowed(dmem_addr)) begin
+          errors++; $display("FAIL dmem write: unexpected address %h at %0t (wrong-path or wrong-address store)",
+                             dmem_addr, $time);
+        end else begin
+          for (int i = 0; i < 4; i++)               // mirror the write into the shadow, lane by lane
+            if (dmem_byte_en[i]) dmem_shadow[dmem_addr[31:2]][8*i +: 8] = dmem_wdata[8*i +: 8];
+        end
+      end
+    end
+  endtask
+
+  // 4) memory array must equal what the write bus said was written
+  task automatic check_dmem_shadow();
+    int bad = 0;
+    for (int i = 0; i < 1024; i++)
+      if (u_dmem.mem[i] !== dmem_shadow[i]) begin
+        bad++;
+        if (bad <= 4) $display("dmem word %0d: memory=%h shadow=%h", i, u_dmem.mem[i], dmem_shadow[i]);
+      end
+    checks++;
+    if (bad != 0) begin errors++; $display("FAIL[%0d] dmem: %0d word(s) differ from the write-bus shadow", checks, bad); end
+  endtask
+
+  // hook: runs both monitors every clock
+  always @(posedge clk) if (mon_en && !reset) begin
+    check_imem_fetch();
+    check_dmem_write();
+  end
+  // ======================= END MEMORY CHECKERS =======================
+
+
+    // ======================= MEMORY CHECKERS =======================
+  localparam int PROG_WORDS = 267;                 // program = words 0..266 (word 266 is the halt loop)
+
+  logic [31:0] imem_golden [0:1023];               // copy of the program taken right after loading
+  logic [31:0] dmem_shadow [0:1023];               // dmem as rebuilt from the observed write bus
+  logic        mon_en      = 0;                    // monitors run only while this is 1
+  int          imem_fetches = 0;
+  int          dmem_writes  = 0;
+
+  // ---------------- INSTRUCTION MEMORY ----------------
+  // 1) one instruction word must equal the expected encoding
+  task automatic check_imem(input int idx, input logic [31:0] exp, input string name);
+    checks++;
+    if (u_imem.mem[idx] !== exp) begin
+      errors++;
+      $display("FAIL[%0d] imem %s: mem[%0d]=%h expected=%h", checks, name, idx, u_imem.mem[idx], exp);
+    end
+  endtask
+
+  // 2) program must not change during the run
+  task automatic snapshot_imem();                  // call right after the program is loaded
+    for (int i = 0; i < 1024; i++) imem_golden[i] = u_imem.mem[i];
+  endtask
+
+  task automatic check_imem_intact();              // call after the run
+    int bad = 0;
+    for (int i = 0; i < 1024; i++)
+      if (u_imem.mem[i] !== imem_golden[i]) begin
+        bad++;
+        if (bad <= 4) $display("imem word %0d changed: %h -> %h", i, imem_golden[i], u_imem.mem[i]);
+      end
+    checks++;
+    if (bad != 0) begin errors++; $display("FAIL[%0d] imem: %0d word(s) changed during the run", checks, bad); end
+  endtask
+
+  // 3) fetch monitor: called every clock while the core runs
+  task automatic check_imem_fetch();
+    imem_fetches++;
+    if (^imem_addr === 1'bx) begin
+      errors++; $display("FAIL imem fetch: X on imem_addr at %0t", $time);
+    end else begin
+      if (imem_addr[1:0] != 2'b00) begin
+        errors++; $display("FAIL imem fetch: misaligned pc %h at %0t", imem_addr, $time);
+      end
+      if (imem_addr[31:2] > PROG_WORDS + 1) begin   // 2 words of slack for fetches behind the halt loop
+        errors++; $display("FAIL imem fetch: pc %h ran past the program at %0t", imem_addr, $time);
+      end
+      if (imem_rdata !== u_imem.mem[imem_addr[31:2]]) begin
+        errors++; $display("FAIL imem fetch: rdata %h != mem[%0d]=%h at %0t",
+                           imem_rdata, imem_addr[31:2], u_imem.mem[imem_addr[31:2]], $time);
+      end
+      if (imem_addr[31:2] < PROG_WORDS && ^imem_rdata === 1'bx) begin
+        errors++; $display("FAIL imem fetch: X instruction at pc %h at %0t", imem_addr, $time);
+      end
+    end
+  endtask
+
+  // ---------------- DATA MEMORY ----------------
+  // 1) whole word, or selected byte lanes (be[i] = 1 checks byte i)
+  task automatic check_dmem(input logic [31:0] addr, input logic [31:0] exp, input string name);
+    checks++;
+    if (u_dmem.mem[addr >> 2] !== exp) begin
+      errors++;
+      $display("FAIL[%0d] dmem %s: mem[%h]=%h expected=%h", checks, name, addr, u_dmem.mem[addr >> 2], exp);
+    end
+  endtask
+
+  task automatic check_dmem_bytes(input logic [31:0] addr, input logic [31:0] exp,
+                                  input logic [3:0] be, input string name);
+    logic [31:0] mask;
+    mask = {{8{be[3]}}, {8{be[2]}}, {8{be[1]}}, {8{be[0]}}};
+    checks++;
+    if ((u_dmem.mem[addr >> 2] & mask) !== (exp & mask)) begin
+      errors++;
+      $display("FAIL[%0d] dmem %s: mem[%h]=%h expected=%h (lanes %b)", checks, name, addr,
+               u_dmem.mem[addr >> 2], exp, be);
+    end
+  endtask
+
+  // 2) addresses this program is allowed to write
+  function automatic bit dmem_addr_allowed(input logic [31:0] a);
+    return (a >= 32'h100 && a <= 32'h12B) ||       // part 1 words and the stress words
+           (a >= 32'h200 && a <= 32'h2BF) ||       // tail spill words
+           (a >= 32'h300 && a <= 32'h32B);         // tail AMO and load/store words
+  endfunction
+
+  // 3) write monitor: called every clock while the core runs
+  task automatic check_dmem_write();
+    if (dmem_we) begin
+      dmem_writes++;
+      if (^{dmem_addr, dmem_wdata, dmem_byte_en} === 1'bx) begin
+        errors++; $display("FAIL dmem write: X on addr/data/byte_en at %0t", $time);
+      end else begin
+        case (dmem_byte_en)
+          4'b0001, 4'b0010, 4'b0100, 4'b1000:      // byte: lane must match addr[1:0]
+            if (dmem_byte_en !== (4'b0001 << dmem_addr[1:0])) begin
+              errors++; $display("FAIL dmem write: byte lane %b != addr %h at %0t", dmem_byte_en, dmem_addr, $time);
+            end
+          4'b0011, 4'b1100:                         // halfword: addr[0]=0, lane matches addr[1]
+            if (dmem_addr[0] || dmem_byte_en !== (dmem_addr[1] ? 4'b1100 : 4'b0011)) begin
+              errors++; $display("FAIL dmem write: halfword lane %b != addr %h at %0t", dmem_byte_en, dmem_addr, $time);
+            end
+          4'b1111:                                  // word: aligned
+            if (dmem_addr[1:0] != 2'b00) begin
+              errors++; $display("FAIL dmem write: misaligned word write %h at %0t", dmem_addr, $time);
+            end
+          default: begin
+            errors++; $display("FAIL dmem write: illegal byte_en %b at %0t", dmem_byte_en, $time);
+          end
+        endcase
+        if (!dmem_addr_allowed(dmem_addr)) begin
+          errors++; $display("FAIL dmem write: unexpected address %h at %0t (wrong-path or wrong-address store)",
+                             dmem_addr, $time);
+        end else begin
+          for (int i = 0; i < 4; i++)               // mirror the write into the shadow, lane by lane
+            if (dmem_byte_en[i]) dmem_shadow[dmem_addr[31:2]][8*i +: 8] = dmem_wdata[8*i +: 8];
+        end
+      end
+    end
+  endtask
+
+  // 4) memory array must equal what the write bus said was written
+  task automatic check_dmem_shadow();
+    int bad = 0;
+    for (int i = 0; i < 1024; i++)
+      if (u_dmem.mem[i] !== dmem_shadow[i]) begin
+        bad++;
+        if (bad <= 4) $display("dmem word %0d: memory=%h shadow=%h", i, u_dmem.mem[i], dmem_shadow[i]);
+      end
+    checks++;
+    if (bad != 0) begin errors++; $display("FAIL[%0d] dmem: %0d word(s) differ from the write-bus shadow", checks, bad); end
+  endtask
+
+  // hook: runs both monitors every clock
+  always @(posedge clk) if (mon_en && !reset) begin
+    check_imem_fetch();
+    check_dmem_write();
+  end
+  // ======================= END MEMORY CHECKERS =======================
