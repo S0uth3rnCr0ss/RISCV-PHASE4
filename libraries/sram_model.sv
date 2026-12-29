@@ -15,7 +15,7 @@ module sram_model #(
 
   logic [31:0] mem [0:DEPTH_WORDS-1];
 
-    assign rdata = (addr[31:2] < DEPTH_WORDS) ? mem[addr[31:2]] : 32'b0;// assign rdata = mem[addr[31:2]];
+  assign rdata = (addr[31:2] < DEPTH_WORDS) ? mem[addr[31:2]] : 32'b0;// assign rdata = mem[addr[31:2]];
 
   always_ff @(posedge clk) begin
       if (we && addr[31:2] < DEPTH_WORDS) begin //if (we) begin

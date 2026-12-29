@@ -711,6 +711,262 @@ module tb_hazards_portable;
     check_int(1, 32'd99, "later write landed");
     
     // =====================================================================
+    // 9. PIPELINE STRESS TESTS
+    // =====================================================================
+    
+    // -------------------------------------------------------------
+    // 9.1 BACK-TO-BACK ALU OPERATIONS
+    // ADD -> SUB -> XOR -> AND -> OR
+    // -------------------------------------------------------------
+    begin_test("STRESS: back-to-back ALU forwarding");
+    
+    emit(addi(5'd1, 5'd0, 15));       // x1 = 15
+    emit(addi(5'd2, 5'd0, 51));       // x2 = 51
+    
+    emit(add_(5'd3, 5'd1, 5'd2));     // x3 = 66
+    emit(sub_(5'd4, 5'd3, 5'd1));     // x4 = 51
+    emit(xor_(5'd5, 5'd4, 5'd2));     // x5 = 0
+    emit(and_(5'd6, 5'd5, 5'd1));     // x6 = 0
+    emit(or_(5'd7, 5'd6, 5'd1));      // x7 = 15
+    
+    go(35);
+    
+    check_int(3, 32'd66, "ADD result");
+    check_int(4, 32'd51, "SUB result");
+    check_int(5, 32'd0,  "XOR result");
+    check_int(6, 32'd0,  "AND result");
+    check_int(7, 32'd15, "OR result");
+    check_cnt("ALU load-use stalls", n_lu, 0);
+    
+    
+    // -------------------------------------------------------------
+    // 9.2 FORWARDING PRIORITY
+    // Multiple writes to same destination
+    // -------------------------------------------------------------
+    begin_test("STRESS: repeated writes to same destination");
+    
+    emit(addi(5'd1, 5'd0, 10));
+    emit(addi(5'd1, 5'd0, 20));
+    emit(addi(5'd1, 5'd0, 30));
+    emit(addi(5'd1, 5'd0, 40));
+    
+    emit(addi(5'd2, 5'd1, 5));        // must use newest x1 = 40
+    
+    go(30);
+    
+    check_int(1, 32'd40, "latest x1 value");
+    check_int(2, 32'd45, "consumer uses newest producer");
+    
+    
+    // -------------------------------------------------------------
+    // 9.3 LOAD-USE CHAIN
+    // LW -> ADD -> SW -> LW
+    // -------------------------------------------------------------
+    begin_test("STRESS: load-use dependency chain");
+    
+    u_dmem.mem[64] = 32'd100;
+    
+    emit(addi(5'd4, 5'd0, 256));
+    emit(lw(5'd5, 5'd4, 0));          // x5 = 100
+    emit(addi(5'd6, 5'd5, 25));       // x6 = 125
+    emit(sw(5'd6, 5'd4, 4));          // mem[65] = 125
+    emit(lw(5'd7, 5'd4, 4));          // x7 = 125
+    
+    go(40);
+    
+    check_int(5, 32'd100, "loaded source");
+    check_int(6, 32'd125, "ADD uses loaded data");
+    check_int(7, 32'd125, "final load");
+    check_mem(65, 32'd125, "stored result");
+    check_cnt("load-use stalls", n_lu, 1);
+    check_write_count(65, 1, "one store transaction");
+    
+    
+    // -------------------------------------------------------------
+    // 9.4 STORE-LOAD SEQUENCE
+    // SW -> LW -> SW -> LW
+    // -------------------------------------------------------------
+    begin_test("STRESS: consecutive store-load transactions");
+    
+    emit(addi(5'd4, 5'd0, 256));
+    emit(addi(5'd5, 5'd0, 111));
+    
+    emit(sw(5'd5, 5'd4, 0));          // mem[64] = 111
+    emit(lw(5'd6, 5'd4, 0));          // x6 = 111
+    emit(sw(5'd6, 5'd4, 4));          // mem[65] = 111
+    emit(lw(5'd7, 5'd4, 4));          // x7 = 111
+    
+    go(40);
+    
+    check_int(6, 32'd111, "first load");
+    check_int(7, 32'd111, "second load");
+    check_mem(64, 32'd111, "first store");
+    check_mem(65, 32'd111, "second store");
+    
+    check_write_count(64, 1, "first store count");
+    check_write_count(65, 1, "second store count");
+    
+    
+    // -------------------------------------------------------------
+    // 9.5 BRANCH-HEAVY SEQUENCE
+    // Taken and not-taken branches mixed with ALU
+    // -------------------------------------------------------------
+    begin_test("STRESS: mixed taken and not-taken branches");
+    
+    emit(addi(5'd1, 5'd0, 5));
+    emit(addi(5'd2, 5'd0, 5));
+    
+    emit(beq(5'd1, 5'd2, 8));         // taken: skip next instruction
+    emit(addi(5'd3, 5'd0, 99));       // must be squashed
+    
+    emit(addi(5'd3, 5'd0, 7));        // branch target
+    
+    emit(bne(5'd1, 5'd2, 8));         // not taken
+    
+    emit(addi(5'd4, 5'd3, 1));        // x4 = 8
+    
+    go(35);
+    
+    check_int(3, 32'd7, "taken branch target");
+    check_int(4, 32'd8, "post-branch ALU result");
+    check_cnt("branch flushes", n_flush, 1);
+    
+    
+    // -------------------------------------------------------------
+    // 9.6 DIV MIXED WITH ALU
+    // DIV -> ADD -> SUB -> dependent instruction
+    // -------------------------------------------------------------
+    begin_test("STRESS: DIV mixed with ALU operations");
+    
+    emit(addi(5'd1, 5'd0, 100));
+    emit(addi(5'd2, 5'd0, 5));
+    
+    emit(div(5'd3, 5'd1, 5'd2));      // x3 = 20
+    emit(addi(5'd4, 5'd3, 10));       // x4 = 30
+    emit(sub_(5'd5, 5'd4, 5'd3));     // x5 = 10
+    emit(add_(5'd6, 5'd5, 5'd4));     // x6 = 40
+    
+    go(90);
+    
+    check_int(3, 32'd20, "DIV result");
+    check_int(4, 32'd30, "ADD after DIV");
+    check_int(5, 32'd10, "SUB after DIV");
+    check_int(6, 32'd40, "dependent ADD");
+    
+    check_range("DIV ex_stall cycles", n_exs, 30, 36);
+    
+    
+    // -------------------------------------------------------------
+    // 9.7 AMO MIXED WITH NORMAL MEMORY OPERATIONS
+    // AMOADD -> LW -> SW -> AMOSWAP
+    // -------------------------------------------------------------
+    begin_test("STRESS: AMO mixed with memory operations");
+    
+    u_dmem.mem[64] = 32'd10;
+    
+    emit(addi(5'd4, 5'd0, 256));
+    emit(addi(5'd5, 5'd0, 5));
+    emit(addi(5'd6, 5'd0, 7));
+    
+    emit(amoadd_w(5'd1, 5'd4, 5'd5)); // old=10, mem=15
+    emit(lw(5'd2, 5'd4, 0));          // x2=15
+    emit(sw(5'd2, 5'd4, 4));          // mem[65]=15
+    emit(amoswap_w(5'd3, 5'd4, 5'd6));// old=15, mem=7
+    
+    go(60);
+    
+    check_int(1, 32'd10, "AMOADD old value");
+    check_int(2, 32'd15, "LW after AMOADD");
+    check_int(3, 32'd15, "AMOSWAP old value");
+    
+    check_mem(64, 32'd7, "AMOSWAP final memory");
+    check_mem(65, 32'd15, "SW after AMO");
+    
+    check_cnt("AMO mem_stall cycles", n_mems, 2);
+    check_write_count(64, 2, "two atomic writes");
+    check_write_count(65, 1, "one normal store");
+    
+    
+    // -------------------------------------------------------------
+    // 9.8 FLOATING-POINT MIXED OPERATIONS
+    // FADD -> FMUL -> FDIV -> FADD
+    // -------------------------------------------------------------
+    begin_test("STRESS: mixed floating-point operations");
+    
+    u_dmem.mem[64] = 32'h3f80_0000;    // 1.0
+    u_dmem.mem[65] = 32'h4000_0000;    // 2.0
+    
+    emit(addi(5'd4, 5'd0, 256));
+    
+    emit(flw(5'd1, 5'd4, 0));         // f1 = 1.0
+    emit(flw(5'd2, 5'd4, 4));         // f2 = 2.0
+    emit(nop());
+    
+    emit(fadd_s(5'd3, 5'd1, 5'd2));   // f3 = 3.0
+    emit(fmul_s(5'd4, 5'd3, 5'd2));   // f4 = 6.0
+    emit(fdiv_s(5'd5, 5'd4, 5'd2));   // f5 = 3.0
+    emit(fadd_s(5'd6, 5'd5, 5'd1));   // f6 = 4.0
+    
+    go(140);
+    
+    check_fp(3, 32'h4040_0000, "FADD = 3.0");
+    check_fp(4, 32'h40c0_0000, "FMUL = 6.0");
+    check_fp(5, 32'h4040_0000, "FDIV = 3.0");
+    check_fp(6, 32'h4080_0000, "final FADD = 4.0");
+    
+    check_range("FP DIV ex_stall cycles", n_exs, 48, 56);
+    
+    
+    // -------------------------------------------------------------
+    // 9.9 MIXED RV32IMAF
+    // Integer + memory + branch + DIV + AMO + FP
+    // -------------------------------------------------------------
+    begin_test("STRESS: complete mixed RV32IMAF pipeline");
+    
+    u_dmem.mem[64] = 32'd5;
+    u_dmem.mem[65] = 32'h3f80_0000;    // 1.0
+    u_dmem.mem[66] = 32'h4000_0000;    // 2.0
+    
+    emit(addi(5'd4, 5'd0, 256));
+    
+    emit(lw(5'd1, 5'd4, 0));          // x1 = 5
+    emit(addi(5'd2, 5'd1, 15));       // x2 = 20
+    emit(addi(5'd3, 5'd0, 4));
+    
+    emit(div(5'd5, 5'd2, 5'd3));      // x5 = 5
+    
+    emit(beq(5'd1, 5'd5, 8));         // taken
+    emit(addi(5'd6, 5'd0, 99));       // squashed
+    
+    emit(amoadd_w(5'd7, 5'd4, 5'd3));// mem[64] = 9, old=5
+    
+    emit(flw(5'd1, 5'd4, 4));         // f1 = 1.0
+    emit(flw(5'd2, 5'd4, 8));         // f2 = 2.0
+    emit(nop());
+    
+    emit(fadd_s(5'd3, 5'd1, 5'd2));   // f3 = 3.0
+    
+    emit(sw(5'd5, 5'd4, 12));         // mem[67] = 5
+    
+    go(140);
+    
+    check_int(1, 32'd5, "integer load");
+    check_int(2, 32'd20, "integer ADD");
+    check_int(5, 32'd5, "DIV result");
+    check_int(6, 32'd0, "branch squashed instruction");
+    check_int(7, 32'd5, "AMO old value");
+    
+    check_mem(64, 32'd9, "AMO memory result");
+    check_mem(67, 32'd5, "final integer store");
+    
+    check_fp(3, 32'h4040_0000, "FP result");
+    
+    check_cnt("mixed branch flushes", n_flush, 1);
+    check_cnt("mixed AMO stalls", n_mems, 1);
+    check_write_count(64, 1, "mixed AMO write count");
+    check_write_count(67, 1, "mixed SW write count");
+    
+    // =====================================================================
     $display("--------------------------------------------------------");
     if (errors == 0) $display("HAZARD TB PASS: %0d checks, 0 errors", checks);
     else             $display("HAZARD TB FAIL: %0d checks, %0d errors", checks, errors);
